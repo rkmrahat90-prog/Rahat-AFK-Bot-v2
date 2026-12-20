@@ -7,6 +7,40 @@ const http = require('http');
 const https = require('https');
 
 // ============================================================
+// HIS AREA (the box he stays in). Change in settings.json -> "area"
+// ============================================================
+const AREA = (() => {
+  const a = config.area || { x1: -3.7, x2: 3.7, z1: 10, z2: 20, y: 63 };
+  return {
+    minX: Math.min(a.x1, a.x2),
+    maxX: Math.max(a.x1, a.x2),
+    minZ: Math.min(a.z1, a.z2),
+    maxZ: Math.max(a.z1, a.z2),
+    y: a.y
+  };
+})();
+
+const AREA_CENTER = {
+  x: Math.floor((AREA.minX + AREA.maxX) / 2),
+  y: Math.floor(AREA.y),
+  z: Math.floor((AREA.minZ + AREA.maxZ) / 2)
+};
+
+// keeps a point inside the box (margin = blocks away from the walls)
+function clampToArea(x, z, margin = 0.5) {
+  return {
+    x: Math.min(Math.max(x, AREA.minX + margin), AREA.maxX - margin),
+    z: Math.min(Math.max(z, AREA.minZ + margin), AREA.maxZ - margin)
+  };
+}
+
+// is a position inside the box? (extra > 0 makes the box bigger)
+function insideArea(pos, extra = 0) {
+  return pos.x >= AREA.minX - extra && pos.x <= AREA.maxX + extra &&
+         pos.z >= AREA.minZ - extra && pos.z <= AREA.maxZ + extra;
+}
+
+// ============================================================
 // EXPRESS SERVER - Keep Render/Aternos alive
 // ============================================================
 const app = express();
@@ -515,18 +549,21 @@ function initializeModules(bot, mcData, defaultMove) {
     });
   }
 
-  // ---------- ROOM CENTER ----------
-  // If "position" is enabled, the center is your settings.json x/y/z.
-  // Otherwise the center is where the bot spawned.
-  let center;
-  if (config.position.enabled) {
-    center = { x: config.position.x, y: config.position.y, z: config.position.z };
-    bot.pathfinder.setMovements(defaultMove);
-    bot.pathfinder.setGoal(new GoalBlock(center.x, center.y, center.z));
-  } else {
-    const p = bot.entity.position;
-    center = { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) };
-  }
+  // ---------- ROOM CENTER (from "area") ----------
+  const center = AREA_CENTER;
+  bot.pathfinder.setMovements(defaultMove);
+  bot.pathfinder.setGoal(new GoalBlock(center.x, center.y, center.z));
+
+  // Watchdog: if he ends up outside his box (and is not fighting/sleeping), walk back
+  addInterval(() => {
+    if (!bot || !botState.connected || !bot.entity) return;
+    if (botState.fighting || botState.sleeping || botState.busy) return;
+    if (!insideArea(bot.entity.position, 1.5)) {
+      console.log('[Area] Outside his area, walking back');
+      bot.pathfinder.setMovements(defaultMove);
+      bot.pathfinder.setGoal(new GoalBlock(center.x, center.y, center.z));
+    }
+  }, 3000);
 
   // ---------- ANTI-AFK ----------
   if (config.utils['anti-afk'].enabled) {
@@ -603,10 +640,13 @@ function startCircleWalk(bot, defaultMove, center) {
     const dir = Math.random() < 0.2 ? -1 : 1;
     angle += dir * (Math.PI / 4 + (Math.random() - 0.5) * 0.8);
 
-    const x = center.x + Math.cos(angle) * radius;
-    const z = center.z + Math.sin(angle) * radius;
+    const raw = {
+      x: center.x + Math.cos(angle) * radius,
+      z: center.z + Math.sin(angle) * radius
+    };
+    const pt = clampToArea(raw.x, raw.z); // never leaves his box
     bot.pathfinder.setMovements(defaultMove);
-    bot.pathfinder.setGoal(new GoalBlock(Math.floor(x), center.y, Math.floor(z)));
+    bot.pathfinder.setGoal(new GoalBlock(Math.floor(pt.x), center.y, Math.floor(pt.z)));
     botState.lastActivity = Date.now();
   }, speed * 0.7, speed * 2);
 }
@@ -840,7 +880,7 @@ function revengeModule(bot, defaultMove, center) {
     try {
       bot.setControlState('jump', false);
       bot.pathfinder.setMovements(defaultMove);
-      const home = origin || center;
+      const home = (origin && insideArea(origin, 0)) ? origin : center; // always ends inside his box
       bot.pathfinder.setGoal(new GoalBlock(home.x, home.y, home.z)); // walk back
     } catch (e) {}
     console.log('[Fight] Done, going back to where it started');
