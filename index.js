@@ -1,6 +1,6 @@
 const mineflayer = require('mineflayer');
 const { Movements, pathfinder, goals } = require('mineflayer-pathfinder');
-const { GoalBlock } = goals;
+const { GoalBlock, GoalNear, GoalFollow } = goals;
 const config = require('./settings.json');
 const express = require('express');
 const http = require('http');
@@ -18,7 +18,10 @@ let botState = {
   lastActivity: Date.now(),
   reconnectAttempts: 0,
   startTime: Date.now(),
-  errors: []
+  errors: [],
+  sleeping: false,
+  fighting: false,
+  busy: false
 };
 
 // Health check endpoint for monitoring
@@ -416,7 +419,7 @@ function createBot() {
       defaultMove.canDig = false;
       defaultMove.allow1by1towers = false;
       defaultMove.allowParkour = false;
-      defaultMove.allowSprinting = false;
+      defaultMove.allowSprinting = true; // needed to chase attackers
 
       initializeModules(bot, mcData, defaultMove);
 
@@ -431,6 +434,9 @@ function createBot() {
     bot.on('end', (reason) => {
       console.log(`[Bot] Disconnected: ${reason || 'Unknown reason'}`);
       botState.connected = false;
+      botState.sleeping = false;
+      botState.fighting = false;
+      botState.busy = false;
       clearAllIntervals();
       if (connectionTimeout) clearTimeout(connectionTimeout);
 
@@ -525,7 +531,7 @@ function initializeModules(bot, mcData, defaultMove) {
   // ---------- ANTI-AFK ----------
   if (config.utils['anti-afk'].enabled) {
     addRandomLoop(() => {
-      if (bot && botState.connected) {
+      if (bot && botState.connected && !botState.sleeping) {
         bot.setControlState('jump', true);
         setTimeout(() => {
           if (bot) bot.setControlState('jump', false);
@@ -555,9 +561,9 @@ function initializeModules(bot, mcData, defaultMove) {
   // ---------- CUSTOM MODULES ----------
   if (config.modules.avoidMobs) avoidMobs(bot);
   if (config.modules.combat) combatModule(bot, mcData);
-  if (config.modules.beds) bedModule(bot, mcData);
+  if (config.modules.beds) bedModule(bot, mcData, defaultMove, center);
   if (config.modules.chat) chatModule(bot);
-  if (config.modules.revenge !== false) revengeModule(bot);
+  if (config.modules.revenge !== false) revengeModule(bot, defaultMove, center);
 
   // ---------- OPTIONAL CHAT MESSAGES ----------
   const cm = config.utils['chat-messages'];
@@ -590,6 +596,7 @@ function startCircleWalk(bot, defaultMove, center) {
 
   addRandomLoop(() => {
     if (!bot || !botState.connected || !bot.entity) return;
+    if (botState.sleeping || botState.fighting || botState.busy) return;
 
     // random radius + random angle step, sometimes walks the other way
     const radius = Math.max(1, maxRadius * (0.5 + Math.random() * 0.5));
@@ -607,7 +614,7 @@ function startCircleWalk(bot, defaultMove, center) {
 function startRandomJump(bot) {
   const base = config.movement['random-jump'].interval;
   addRandomLoop(() => {
-    if (!bot || !botState.connected) return;
+    if (!bot || !botState.connected || botState.sleeping || botState.fighting) return;
     bot.setControlState('jump', true);
     setTimeout(() => {
       if (bot) bot.setControlState('jump', false);
@@ -619,7 +626,7 @@ function startRandomJump(bot) {
 function startLookAround(bot) {
   const base = config.movement['look-around'].interval;
   addRandomLoop(() => {
-    if (!bot || !botState.connected) return;
+    if (!bot || !botState.connected || botState.sleeping) return;
     const yaw = Math.random() * Math.PI * 2;
     const pitch = (Math.random() - 0.5) * Math.PI / 4;
     bot.look(yaw, pitch, false); // false = smooth turn, not an instant snap
@@ -696,51 +703,101 @@ function combatModule(bot, mcData) {
   });
 }
 
-// Bed module
-function bedModule(bot, mcData) {
+// Bed module: at night he walks to a nearby bed and sleeps in it
+function bedModule(bot, mcData, defaultMove, center) {
+  bot.on('sleep', () => {
+    botState.sleeping = true;
+    console.log('[Bed] Sleeping...');
+  });
+
+  bot.on('wake', () => {
+    botState.sleeping = false;
+    console.log('[Bed] Woke up');
+    if (!botState.fighting) {
+      try {
+        bot.pathfinder.setMovements(defaultMove);
+        bot.pathfinder.setGoal(new GoalBlock(center.x, center.y, center.z));
+      } catch (e) {}
+    }
+  });
+
   addInterval(async () => {
-    if (!bot || !botState.connected) return;
+    if (!bot || !botState.connected || botState.busy) return;
+    if (!config.beds['place-night']) return;
+    if (botState.fighting || bot.isSleeping) return;
 
     try {
-      const isNight = bot.time.timeOfDay >= 12500 && bot.time.timeOfDay <= 23500;
+      const t = bot.time.timeOfDay;
+      const isNight = t >= 12500 && t <= 23500;
+      if (!isNight) return;
 
-      if (config.beds['place-night'] && isNight && !bot.isSleeping) {
-        const bedBlock = bot.findBlock({
-          matching: block => block.name.includes('bed'),
-          maxDistance: 8
-        });
+      const bedBlock = bot.findBlock({
+        matching: block => block.name.includes('bed'),
+        maxDistance: 16
+      });
+      if (!bedBlock) return;
 
-        if (bedBlock) {
-          try {
-            await bot.sleep(bedBlock);
-            console.log('[Bed] Sleeping...');
-          } catch (e) {
-            // Can't sleep - maybe not night enough or monsters nearby
-          }
-        }
+      botState.busy = true;
+
+      // walk next to the bed first (max 15 seconds)
+      if (bot.entity.position.distanceTo(bedBlock.position) > 2.5) {
+        bot.pathfinder.setMovements(defaultMove);
+        await Promise.race([
+          bot.pathfinder.goto(new GoalNear(bedBlock.position.x, bedBlock.position.y, bedBlock.position.z, 2)),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('walk timeout')), 15000))
+        ]);
       }
+
+      await bot.sleep(bedBlock);
     } catch (e) {
-      console.log('[Bed] Error:', e.message);
+      console.log('[Bed] Could not sleep:', e.message);
+      try { bot.pathfinder.setGoal(null); } catch (err) {}
+    } finally {
+      botState.busy = false;
     }
-  }, 10000);
+  }, 5000);
 }
 
-// Revenge module: if a player hits the bot, the bot hits back.
+// Revenge module: if a player hits the bot, he wakes up, CHASES them and
+// keeps hitting until they run away or the fight times out.
 // Works in creative too (creative players take no damage, so we detect the
 // attacker by their arm swing while they are close and facing the bot).
-function revengeModule(bot) {
-  const REACH = 4;               // how close the attacker must be (blocks)
-  const REVENGE_TIME = 10000;    // keep hitting back for 10 seconds
-  const ignore = (config.combat && config.combat['revenge-ignore']) || []; // names that are safe
+function revengeModule(bot, defaultMove, center) {
+  const HIT_REACH = 3.2;         // distance where he starts hitting
+  const NOTICE_REACH = 4.5;      // distance where a swing counts as an attack
+  const GIVE_UP_TIME = 20000;    // stops 20s after the last hit on him
+  const MAX_CHASE = 40;          // gives up if the player gets this far away
+  const ignore = (config.combat && config.combat['revenge-ignore']) || []; // safe names
   let target = null;
   let until = 0;
+  let lastHit = 0;
+  let chasing = false;
+  let tickBusy = false;
 
   function setTarget(entity) {
     if (!entity || entity.type !== 'player' || entity.username === bot.username) return;
     if (ignore.includes(entity.username)) return;
+
+    until = Date.now() + GIVE_UP_TIME; // every new hit extends the fight
+    if (target && target.id === entity.id) return;
+
     target = entity;
-    until = Date.now() + REVENGE_TIME;
+    chasing = false;
+    botState.fighting = true;
     console.log(`[Revenge] Fighting back against ${entity.username}`);
+    if (bot.isSleeping) bot.wake().catch(() => {});
+  }
+
+  function stopFighting() {
+    target = null;
+    chasing = false;
+    botState.fighting = false;
+    try {
+      bot.setControlState('jump', false);
+      bot.pathfinder.setMovements(defaultMove);
+      bot.pathfinder.setGoal(new GoalBlock(center.x, center.y, center.z)); // go back home
+    } catch (e) {}
+    console.log('[Revenge] Fight over, going back');
   }
 
   // Someone swings an arm near the bot while looking at it
@@ -748,17 +805,15 @@ function revengeModule(bot) {
     try {
       if (!entity || entity.type !== 'player' || entity.username === bot.username) return;
       if (!entity.position || !bot.entity) return;
-      const dist = entity.position.distanceTo(bot.entity.position);
-      if (dist > REACH) return;
+      if (entity.position.distanceTo(bot.entity.position) > NOTICE_REACH) return;
 
-      // is the attacker facing the bot?
       const dx = bot.entity.position.x - entity.position.x;
       const dz = bot.entity.position.z - entity.position.z;
       const len = Math.sqrt(dx * dx + dz * dz) || 1;
       const lookX = -Math.sin(entity.yaw);
       const lookZ = -Math.cos(entity.yaw);
       const dot = (dx / len) * lookX + (dz / len) * lookZ;
-      if (dot > 0.7) setTarget(entity);
+      if (dot > 0.6) setTarget(entity);
     } catch (e) {
       console.log('[Revenge] Error:', e.message);
     }
@@ -770,7 +825,7 @@ function revengeModule(bot) {
       if (entity !== bot.entity) return;
       const near = Object.values(bot.entities)
         .filter(e => e.type === 'player' && e.username !== bot.username && e.position &&
-          e.position.distanceTo(bot.entity.position) < REACH + 1)
+          e.position.distanceTo(bot.entity.position) < NOTICE_REACH + 1)
         .sort((a, b) =>
           a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position));
       if (near.length > 0) setTarget(near[0]);
@@ -779,23 +834,49 @@ function revengeModule(bot) {
     }
   });
 
-  // Hit the target while it is in reach
+  // Fight loop
   addInterval(async () => {
-    if (!bot || !botState.connected || !target) return;
+    if (!bot || !botState.connected || !target || tickBusy) return;
+    tickBusy = true;
     try {
-      if (Date.now() > until || !bot.entities[target.id]) {
-        target = null;
+      const live = bot.entities[target.id];
+      if (Date.now() > until || !live || !bot.entity ||
+          live.position.distanceTo(bot.entity.position) > MAX_CHASE) {
+        stopFighting();
         return;
       }
+
+      target = live;
       const dist = target.position.distanceTo(bot.entity.position);
-      if (dist <= REACH) {
+
+      // run after the attacker
+      if (!chasing) {
+        chasing = true;
+        bot.pathfinder.setMovements(defaultMove);
+        bot.pathfinder.setGoal(new GoalFollow(target, 1.5), true);
+      }
+
+      // in reach: look at him and hit like a real player
+      if (dist <= HIT_REACH) {
         await bot.lookAt(target.position.offset(0, target.height * 0.9, 0), true);
-        bot.attack(target);
+
+        const now = Date.now();
+        if (now - lastHit >= 520 + Math.random() * 180) {
+          // jump before the hit sometimes (critical hit)
+          if (bot.entity.onGround && Math.random() < 0.5) {
+            bot.setControlState('jump', true);
+            setTimeout(() => { if (bot) bot.setControlState('jump', false); }, 120);
+          }
+          bot.attack(target);
+          lastHit = now;
+        }
       }
     } catch (e) {
       console.log('[Revenge] Error:', e.message);
+    } finally {
+      tickBusy = false;
     }
-  }, 600);
+  }, 100);
 }
 
 // Chat module
