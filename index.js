@@ -318,8 +318,26 @@ let isReconnecting = false;
 
 function clearAllIntervals() {
   console.log(`[Cleanup] Clearing ${activeIntervals.length} intervals`);
-  activeIntervals.forEach(id => clearInterval(id));
+  activeIntervals.forEach(id => (id && id.stop ? id.stop() : clearInterval(id)));
   activeIntervals = [];
+}
+
+// Runs fn at RANDOM times between min and max ms (looks more human than a fixed timer)
+function addRandomLoop(fn, min, max) {
+  let stopped = false;
+  const handle = {
+    t: null,
+    stop() { stopped = true; clearTimeout(handle.t); }
+  };
+  const next = () => min + Math.random() * (max - min);
+  const tick = () => {
+    if (stopped) return;
+    try { fn(); } catch (e) { console.log('[Loop] Error:', e.message); }
+    handle.t = setTimeout(tick, next());
+  };
+  handle.t = setTimeout(tick, next());
+  activeIntervals.push(handle);
+  return handle;
 }
 
 function addInterval(callback, delay) {
@@ -506,15 +524,15 @@ function initializeModules(bot, mcData, defaultMove) {
 
   // ---------- ANTI-AFK ----------
   if (config.utils['anti-afk'].enabled) {
-    addInterval(() => {
+    addRandomLoop(() => {
       if (bot && botState.connected) {
         bot.setControlState('jump', true);
         setTimeout(() => {
           if (bot) bot.setControlState('jump', false);
-        }, 100);
+        }, 100 + Math.random() * 200);
         botState.lastActivity = Date.now();
       }
-    }, 30000); // jump every 30 seconds
+    }, 20000, 55000); // jump at random times, 20-55 seconds
 
     if (config.utils['anti-afk'].sneak) {
       bot.setControlState('sneak', true);
@@ -565,52 +583,47 @@ function initializeModules(bot, mcData, defaultMove) {
 // ============================================================
 // Walks in small circles AROUND THE ROOM CENTER (like a dog).
 function startCircleWalk(bot, defaultMove, center) {
-  const radius = config.movement['circle-walk'].radius;
+  const maxRadius = config.movement['circle-walk'].radius;
+  const speed = Math.max(config.movement['circle-walk'].speed, 1500);
   let angle = 0;
 
-  addInterval(() => {
+  addRandomLoop(() => {
     if (!bot || !botState.connected || !bot.entity) return;
 
-    try {
-      const x = center.x + Math.cos(angle) * radius;
-      const z = center.z + Math.sin(angle) * radius;
-      bot.pathfinder.setMovements(defaultMove);
-      bot.pathfinder.setGoal(new GoalBlock(Math.floor(x), center.y, Math.floor(z)));
-      angle += Math.PI / 4;
-      botState.lastActivity = Date.now();
-    } catch (e) {
-      console.log('[CircleWalk] Error:', e.message);
-    }
-  }, Math.max(config.movement['circle-walk'].speed, 1500));
+    // random radius + random angle step, sometimes walks the other way
+    const radius = Math.max(1, maxRadius * (0.5 + Math.random() * 0.5));
+    const dir = Math.random() < 0.2 ? -1 : 1;
+    angle += dir * (Math.PI / 4 + (Math.random() - 0.5) * 0.8);
+
+    const x = center.x + Math.cos(angle) * radius;
+    const z = center.z + Math.sin(angle) * radius;
+    bot.pathfinder.setMovements(defaultMove);
+    bot.pathfinder.setGoal(new GoalBlock(Math.floor(x), center.y, Math.floor(z)));
+    botState.lastActivity = Date.now();
+  }, speed * 0.7, speed * 2);
 }
 
 function startRandomJump(bot) {
-  addInterval(() => {
+  const base = config.movement['random-jump'].interval;
+  addRandomLoop(() => {
     if (!bot || !botState.connected) return;
-    try {
-      bot.setControlState('jump', true);
-      setTimeout(() => {
-        if (bot) bot.setControlState('jump', false);
-      }, 300);
-      botState.lastActivity = Date.now();
-    } catch (e) {
-      console.log('[RandomJump] Error:', e.message);
-    }
-  }, config.movement['random-jump'].interval);
+    bot.setControlState('jump', true);
+    setTimeout(() => {
+      if (bot) bot.setControlState('jump', false);
+    }, 200 + Math.random() * 200);
+    botState.lastActivity = Date.now();
+  }, base * 0.5, base * 2.5);
 }
 
 function startLookAround(bot) {
-  addInterval(() => {
+  const base = config.movement['look-around'].interval;
+  addRandomLoop(() => {
     if (!bot || !botState.connected) return;
-    try {
-      const yaw = Math.random() * Math.PI * 2;
-      const pitch = (Math.random() - 0.5) * Math.PI / 4;
-      bot.look(yaw, pitch, true);
-      botState.lastActivity = Date.now();
-    } catch (e) {
-      console.log('[LookAround] Error:', e.message);
-    }
-  }, config.movement['look-around'].interval);
+    const yaw = Math.random() * Math.PI * 2;
+    const pitch = (Math.random() - 0.5) * Math.PI / 4;
+    bot.look(yaw, pitch, false); // false = smooth turn, not an instant snap
+    botState.lastActivity = Date.now();
+  }, base * 0.4, base * 2.5);
 }
 
 // ============================================================
