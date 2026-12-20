@@ -758,46 +758,104 @@ function bedModule(bot, mcData, defaultMove, center) {
   }, 5000);
 }
 
-// Revenge module: if a player hits the bot, he wakes up, CHASES them and
-// keeps hitting until they run away or the fight times out.
+// Fight module
+// 1) If a player hits him: he wakes up, follows them and hits 2 times, then stops.
+// 2) If a hostile monster comes within 10 blocks: he kills it.
+// After either fight he walks back to the spot where he first noticed it.
 // Works in creative too (creative players take no damage, so we detect the
 // attacker by their arm swing while they are close and facing the bot).
 function revengeModule(bot, defaultMove, center) {
-  const HIT_REACH = 3.2;         // distance where he starts hitting
-  const NOTICE_REACH = 4.5;      // distance where a swing counts as an attack
-  const GIVE_UP_TIME = 20000;    // stops 20s after the last hit on him
-  const MAX_CHASE = 40;          // gives up if the player gets this far away
+  const HIT_REACH = 3.2;          // distance where he starts hitting
+  const NOTICE_REACH = 4.5;       // distance where a swing counts as an attack
+  const MAX_HITS = 2;             // hits on a player, then he stops
+  const COOLDOWN = 10000;         // after a fight he ignores that player for 10s
+  const GIVE_UP_TIME = 15000;     // gives up on a player after this long
+  const MAX_CHASE = 40;           // gives up if the player gets this far away
+  const MONSTER_RANGE = 10;       // kills monsters within this many blocks
   const ignore = (config.combat && config.combat['revenge-ignore']) || []; // safe names
+  const huntMonsters = !(config.combat && config.combat['hunt-monsters'] === false);
+
+  const hostileNames = new Set([
+    'zombie', 'zombie_villager', 'husk', 'drowned', 'skeleton', 'stray', 'wither_skeleton',
+    'creeper', 'spider', 'cave_spider', 'witch', 'slime', 'magma_cube', 'phantom',
+    'pillager', 'vindicator', 'evoker', 'ravager', 'vex', 'silverfish', 'endermite',
+    'blaze', 'ghast', 'guardian', 'elder_guardian', 'hoglin', 'zoglin', 'piglin_brute',
+    'shulker', 'bogged', 'breeze'
+  ]);
+  const neutralNames = new Set(['enderman', 'zombified_piglin', 'piglin']);
+
+  let mode = null;                // 'player' | 'monster' | null
   let target = null;
   let until = 0;
+  let hits = 0;
   let lastHit = 0;
   let chasing = false;
   let tickBusy = false;
+  let origin = null;              // where he was when he noticed the fight
+  const cooldowns = {};           // player name -> time until he ignores them
 
-  function setTarget(entity) {
-    if (!entity || entity.type !== 'player' || entity.username === bot.username) return;
-    if (ignore.includes(entity.username)) return;
+  function isHostile(e) {
+    if (!e || !e.position || e === bot.entity) return false;
+    const name = (e.name || '').toLowerCase();
+    if (neutralNames.has(name)) return false;
+    return hostileNames.has(name) || e.type === 'hostile';
+  }
 
-    until = Date.now() + GIVE_UP_TIME; // every new hit extends the fight
-    if (target && target.id === entity.id) return;
+  function pickMonster() {
+    if (!bot.entity) return null;
+    const list = Object.values(bot.entities)
+      .filter(e => isHostile(e) && e.position.distanceTo(bot.entity.position) <= MONSTER_RANGE)
+      .sort((a, b) =>
+        a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position));
+    return list.length > 0 ? list[0] : null;
+  }
 
+  function rememberOrigin() {
+    if (origin || !bot.entity) return;
+    const p = bot.entity.position;
+    origin = { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) };
+  }
+
+  function startFight(newMode, entity) {
+    rememberOrigin();
+    mode = newMode;
     target = entity;
     chasing = false;
+    hits = 0;
+    until = Date.now() + (newMode === 'player' ? GIVE_UP_TIME : 30000);
     botState.fighting = true;
-    console.log(`[Revenge] Fighting back against ${entity.username}`);
-    if (bot.isSleeping) bot.wake().catch(() => {});
+    console.log(`[Fight] ${newMode === 'player' ? 'Fighting player' : 'Killing monster'}: ${entity.username || entity.name}`);
+    if (bot.isSleeping && newMode === 'player') bot.wake().catch(() => {});
   }
 
   function stopFighting() {
+    if (mode === 'player' && target && target.username) {
+      cooldowns[target.username] = Date.now() + COOLDOWN; // no instant restart
+    }
+    mode = null;
     target = null;
     chasing = false;
+    hits = 0;
     botState.fighting = false;
     try {
       bot.setControlState('jump', false);
       bot.pathfinder.setMovements(defaultMove);
-      bot.pathfinder.setGoal(new GoalBlock(center.x, center.y, center.z)); // go back home
+      const home = origin || center;
+      bot.pathfinder.setGoal(new GoalBlock(home.x, home.y, home.z)); // walk back
     } catch (e) {}
-    console.log('[Revenge] Fight over, going back');
+    console.log('[Fight] Done, going back to where it started');
+    origin = null;
+  }
+
+  function onPlayerAttack(entity) {
+    if (!entity || entity.type !== 'player' || entity.username === bot.username) return;
+    if (ignore.includes(entity.username)) return;
+    if (cooldowns[entity.username] && Date.now() < cooldowns[entity.username]) return;
+    if (mode === 'player' && target && target.id === entity.id) {
+      until = Date.now() + GIVE_UP_TIME; // same player hits again, keep going
+      return;
+    }
+    startFight('player', entity);
   }
 
   // Someone swings an arm near the bot while looking at it
@@ -813,9 +871,9 @@ function revengeModule(bot, defaultMove, center) {
       const lookX = -Math.sin(entity.yaw);
       const lookZ = -Math.cos(entity.yaw);
       const dot = (dx / len) * lookX + (dz / len) * lookZ;
-      if (dot > 0.6) setTarget(entity);
+      if (dot > 0.6) onPlayerAttack(entity);
     } catch (e) {
-      console.log('[Revenge] Error:', e.message);
+      console.log('[Fight] Error:', e.message);
     }
   });
 
@@ -828,11 +886,21 @@ function revengeModule(bot, defaultMove, center) {
           e.position.distanceTo(bot.entity.position) < NOTICE_REACH + 1)
         .sort((a, b) =>
           a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position));
-      if (near.length > 0) setTarget(near[0]);
+      if (near.length > 0) onPlayerAttack(near[0]);
     } catch (e) {
-      console.log('[Revenge] Error:', e.message);
+      console.log('[Fight] Error:', e.message);
     }
   });
+
+  // Look for monsters every second
+  if (huntMonsters) {
+    addInterval(() => {
+      if (!bot || !botState.connected || !bot.entity) return;
+      if (target || botState.busy || bot.isSleeping) return;
+      const monster = pickMonster();
+      if (monster) startFight('monster', monster);
+    }, 1000);
+  }
 
   // Fight loop
   addInterval(async () => {
@@ -840,8 +908,14 @@ function revengeModule(bot, defaultMove, center) {
     tickBusy = true;
     try {
       const live = bot.entities[target.id];
-      if (Date.now() > until || !live || !bot.entity ||
-          live.position.distanceTo(bot.entity.position) > MAX_CHASE) {
+      const timeUp = Date.now() > until;
+
+      // target gone (dead / left)
+      if (!live || !bot.entity) {
+        if (mode === 'monster') {
+          const next = pickMonster();
+          if (next) { startFight('monster', next); return; }
+        }
         stopFighting();
         return;
       }
@@ -849,30 +923,47 @@ function revengeModule(bot, defaultMove, center) {
       target = live;
       const dist = target.position.distanceTo(bot.entity.position);
 
-      // run after the attacker
+      if (mode === 'player' && (timeUp || dist > MAX_CHASE)) {
+        stopFighting();
+        return;
+      }
+      if (mode === 'monster' && (timeUp || dist > MONSTER_RANGE + 6)) {
+        const next = pickMonster();
+        if (next && next.id !== target.id) { startFight('monster', next); return; }
+        stopFighting();
+        return;
+      }
+
+      // run after the target
       if (!chasing) {
         chasing = true;
         bot.pathfinder.setMovements(defaultMove);
-        bot.pathfinder.setGoal(new GoalFollow(target, 1.5), true);
+        bot.pathfinder.setGoal(new GoalFollow(target, 1.2), true); // FOLLOW the target
       }
 
-      // in reach: look at him and hit like a real player
+      // in reach: look at it and hit like a real player
       if (dist <= HIT_REACH) {
-        await bot.lookAt(target.position.offset(0, target.height * 0.9, 0), true);
+        await bot.lookAt(target.position.offset(0, (target.height || 1.6) * 0.9, 0), true);
 
         const now = Date.now();
         if (now - lastHit >= 520 + Math.random() * 180) {
-          // jump before the hit sometimes (critical hit)
+          // jump before some hits (critical hit)
           if (bot.entity.onGround && Math.random() < 0.5) {
             bot.setControlState('jump', true);
             setTimeout(() => { if (bot) bot.setControlState('jump', false); }, 120);
           }
           bot.attack(target);
           lastHit = now;
+
+          // players: only MAX_HITS hits, then stop
+          if (mode === 'player') {
+            hits++;
+            if (hits >= MAX_HITS) stopFighting();
+          }
         }
       }
     } catch (e) {
-      console.log('[Revenge] Error:', e.message);
+      console.log('[Fight] Error:', e.message);
     } finally {
       tickBusy = false;
     }
