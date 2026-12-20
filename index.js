@@ -557,6 +557,7 @@ function initializeModules(bot, mcData, defaultMove) {
   if (config.modules.combat) combatModule(bot, mcData);
   if (config.modules.beds) bedModule(bot, mcData);
   if (config.modules.chat) chatModule(bot);
+  if (config.modules.revenge !== false) revengeModule(bot);
 
   // ---------- OPTIONAL CHAT MESSAGES ----------
   const cm = config.utils['chat-messages'];
@@ -722,6 +723,79 @@ function bedModule(bot, mcData) {
       console.log('[Bed] Error:', e.message);
     }
   }, 10000);
+}
+
+// Revenge module: if a player hits the bot, the bot hits back.
+// Works in creative too (creative players take no damage, so we detect the
+// attacker by their arm swing while they are close and facing the bot).
+function revengeModule(bot) {
+  const REACH = 4;               // how close the attacker must be (blocks)
+  const REVENGE_TIME = 10000;    // keep hitting back for 10 seconds
+  const ignore = (config.combat && config.combat['revenge-ignore']) || []; // names that are safe
+  let target = null;
+  let until = 0;
+
+  function setTarget(entity) {
+    if (!entity || entity.type !== 'player' || entity.username === bot.username) return;
+    if (ignore.includes(entity.username)) return;
+    target = entity;
+    until = Date.now() + REVENGE_TIME;
+    console.log(`[Revenge] Fighting back against ${entity.username}`);
+  }
+
+  // Someone swings an arm near the bot while looking at it
+  bot.on('entitySwingArm', (entity) => {
+    try {
+      if (!entity || entity.type !== 'player' || entity.username === bot.username) return;
+      if (!entity.position || !bot.entity) return;
+      const dist = entity.position.distanceTo(bot.entity.position);
+      if (dist > REACH) return;
+
+      // is the attacker facing the bot?
+      const dx = bot.entity.position.x - entity.position.x;
+      const dz = bot.entity.position.z - entity.position.z;
+      const len = Math.sqrt(dx * dx + dz * dz) || 1;
+      const lookX = -Math.sin(entity.yaw);
+      const lookZ = -Math.cos(entity.yaw);
+      const dot = (dx / len) * lookX + (dz / len) * lookZ;
+      if (dot > 0.7) setTarget(entity);
+    } catch (e) {
+      console.log('[Revenge] Error:', e.message);
+    }
+  });
+
+  // Fallback: if the bot is ever in survival and actually gets hurt
+  bot.on('entityHurt', (entity) => {
+    try {
+      if (entity !== bot.entity) return;
+      const near = Object.values(bot.entities)
+        .filter(e => e.type === 'player' && e.username !== bot.username && e.position &&
+          e.position.distanceTo(bot.entity.position) < REACH + 1)
+        .sort((a, b) =>
+          a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position));
+      if (near.length > 0) setTarget(near[0]);
+    } catch (e) {
+      console.log('[Revenge] Error:', e.message);
+    }
+  });
+
+  // Hit the target while it is in reach
+  addInterval(async () => {
+    if (!bot || !botState.connected || !target) return;
+    try {
+      if (Date.now() > until || !bot.entities[target.id]) {
+        target = null;
+        return;
+      }
+      const dist = target.position.distanceTo(bot.entity.position);
+      if (dist <= REACH) {
+        await bot.lookAt(target.position.offset(0, target.height * 0.9, 0), true);
+        bot.attack(target);
+      }
+    } catch (e) {
+      console.log('[Revenge] Error:', e.message);
+    }
+  }, 600);
 }
 
 // Chat module
