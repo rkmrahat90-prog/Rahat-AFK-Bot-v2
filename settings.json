@@ -1,7 +1,7 @@
 {
   "name": "AFK Bot",
   "bot-account": {
-    "username": "Rahat is a very very good dev",
+    "username": "RahaT_OP_COOL1",
     "password": "",
     "type": "offline"
   },
@@ -19,7 +19,7 @@
   "utils": {
     "auto-auth": {
       "enabled": true,
-      "password": "rahat"
+      "password": "Perzuu"
     },
     "anti-afk": {
       "enabled": true,
@@ -31,13 +31,13 @@
       "repeat-delay": 500,
       "messages": [
         "I'm a regular player",
-        "Rahat is a very good dev",
+        "Rahat is a very good dev !!",
         "I like to play Minecraft!"
       ]
     },
     "chat-log": true,
     "auto-reconnect": true,
-    "auto-reconnect-delay": 1500,
+    "auto-reconnect-delay": 2000,
     "max-reconnect-delay": 20000,
     "periodic-rejoin": {
       "enabled": false,
@@ -49,8 +49,8 @@
     "enabled": true,
     "circle-walk": {
       "enabled": true,
-      "radius": 9,
-      "speed": 3300
+      "radius": 4,
+      "speed": 3000
     },
     "look-around": {
       "enabled": true,
